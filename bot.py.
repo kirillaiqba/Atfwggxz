@@ -1,0 +1,578 @@
+import os
+import csv
+import io
+import asyncio
+import aiosqlite
+from datetime import datetime, timedelta
+from aiogram import Bot, Dispatcher, types, F
+from aiogram.filters import Command
+from aiogram.types import (
+    InlineKeyboardMarkup, InlineKeyboardButton,
+    ReplyKeyboardMarkup, KeyboardButton, FSInputFile
+)
+from aiogram.fsm.context import FSMContext
+from aiogram.fsm.state import State, StatesGroup
+
+BOT_TOKEN = os.getenv("BOT_TOKEN")
+ADMIN_IDS = [int(x) for x in os.getenv("ADMIN_IDS", "").split(",") if x]
+DB_PATH = "/data/numbers.db"  # Railway Volume
+ORDER_TIMEOUT_MIN = 10
+MAX_NUMBERS_PER_USER = 5
+TIMEOUT_THRESHOLD = 3
+UNBLOCK_HOURS = 24
+
+bot = Bot(token=BOT_TOKEN)
+dp = Dispatcher()
+
+SERVICES = {
+    "tg": "Telegram",
+    "vk": "VK",
+    "max": "MAX",
+    "dating": "Сайты знакомств",
+}
+
+# ===================== БД =====================
+async def init_db():
+    os.makedirs(os.path.dirname(DB_PATH), exist_ok=True)
+    async with aiosqlite.connect(DB_PATH) as db:
+        await db.executescript("""
+        CREATE TABLE IF NOT EXISTS users (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            tg_id INTEGER UNIQUE,
+            rating INTEGER DEFAULT 0,
+            timeouts INTEGER DEFAULT 0,
+            banned INTEGER DEFAULT 0
+        );
+        CREATE TABLE IF NOT EXISTS numbers (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            owner_id INTEGER,
+            phone TEXT UNIQUE,
+            service TEXT,
+            status TEXT DEFAULT 'active',
+            blocked_at TIMESTAMP
+        );
+        CREATE TABLE IF NOT EXISTS orders (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            number_id INTEGER,
+            customer_id INTEGER,
+            owner_id INTEGER,
+            sms_code TEXT,
+            status TEXT DEFAULT 'waiting',
+            created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+        );
+        """)
+        await db.commit()
+
+async def get_user(tg_id: int):
+    async with aiosqlite.connect(DB_PATH) as db:
+        cur = await db.execute("SELECT id, rating, timeouts, banned FROM users WHERE tg_id=?", (tg_id,))
+        row = await cur.fetchone()
+        if not row:
+            await db.execute("INSERT INTO users (tg_id) VALUES (?)", (tg_id,))
+            await db.commit()
+            cur = await db.execute("SELECT id, rating, timeouts, banned FROM users WHERE tg_id=?", (tg_id,))
+            row = await cur.fetchone()
+        return {"id": row[0], "rating": row[1], "timeouts": row[2], "banned": row[3]}
+
+# ===================== FSM =====================
+class AddNumber(StatesGroup):
+    phone = State()
+    service = State()
+
+class AdminState(StatesGroup):
+    block_phone = State()
+    manual_code = State()
+    ban_user = State()
+
+# ===================== МЕНЮ =====================
+def main_kb(is_admin: bool = False):
+    rows = [
+        [KeyboardButton(text="📱 Сдать номер"), KeyboardButton(text="🔑 Получить номер")],
+        [KeyboardButton(text="📋 Мои номера"), KeyboardButton(text="📊 Статистика")],
+        [KeyboardButton(text="📜 Мои заказы")],
+    ]
+    if is_admin:
+        rows.append([KeyboardButton(text="🛠 Админ-панель")])
+    return ReplyKeyboardMarkup(keyboard=rows, resize_keyboard=True)
+
+@dp.message(Command("start"))
+async def cmd_start(message: types.Message):
+    user = await get_user(message.from_user.id)
+    if user["banned"]:
+        await message.answer("🚫 Вы забанены.")
+        return
+    is_admin = message.from_user.id in ADMIN_IDS
+    await message.answer(
+        "Привет! Я бот для обмена номерами.\n\n"
+        "📱 <b>Сдать номер</b> — добавить свой номер.\n"
+        "🔑 <b>Получить номер</b> — взять чужой номер.\n"
+        "⚠️ Когда придёт SMS — отправь <code>/sms КОД</code>.\n"
+        f"⏱ На заказ даётся {ORDER_TIMEOUT_MIN} минут.",
+        reply_markup=main_kb(is_admin),
+        parse_mode="HTML"
+    )
+
+# ===================== СДАТЬ НОМЕР =====================
+@dp.message(F.text == "📱 Сдать номер")
+async def add_number_start(message: types.Message, state: FSMContext):
+    user = await get_user(message.from_user.id)
+    if user["banned"]:
+        await message.answer("🚫 Вы забанены.")
+        return
+    async with aiosqlite.connect(DB_PATH) as db:
+        cur = await db.execute(
+            "SELECT COUNT(*) FROM numbers WHERE owner_id=? AND status!='blocked'",
+            (user["id"],)
+        )
+        count = (await cur.fetchone())[0]
+    if count >= MAX_NUMBERS_PER_USER:
+        await message.answer(f"❌ Лимит {MAX_NUMBERS_PER_USER} номеров. Удалить старые нельзя — обратитесь к админу.")
+        return
+    await state.set_state(AddNumber.phone)
+    await message.answer("Введи номер в формате <code>+79991234567</code>", parse_mode="HTML")
+
+@dp.message(AddNumber.phone, F.text.regexp(r"^\+\d{10,15}$"))
+async def add_number_phone(message: types.Message, state: FSMContext):
+    phone = message.text
+    async with aiosqlite.connect(DB_PATH) as db:
+        cur = await db.execute("SELECT id FROM numbers WHERE phone=?", (phone,))
+        if await cur.fetchone():
+            await message.answer("❌ Этот номер уже в базе. Введи другой или /cancel.")
+            return
+    await state.update_data(phone=phone)
+    kb = InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text=name, callback_data=f"svc:{code}")]
+        for code, name in SERVICES.items()
+    ])
+    await state.set_state(AddNumber.service)
+    await message.answer("Под какой сервис этот номер?", reply_markup=kb)
+
+@dp.callback_query(AddNumber.service, F.data.startswith("svc:"))
+async def add_number_service(callback: types.CallbackQuery, state: FSMContext):
+    service = callback.data.split(":")[1]
+    data = await state.get_data()
+    phone = data["phone"]
+    user = await get_user(callback.from_user.id)
+    async with aiosqlite.connect(DB_PATH) as db:
+        await db.execute(
+            "INSERT INTO numbers (owner_id, phone, service, status) VALUES (?, ?, ?, 'active')",
+            (user["id"], phone, service)
+        )
+        await db.commit()
+    await state.clear()
+    await callback.message.edit_text(
+        f"✅ Номер <code>{phone}</code> добавлен под <b>{SERVICES[service]}</b>.",
+        parse_mode="HTML"
+    )
+
+# ===================== ПОЛУЧИТЬ НОМЕР =====================
+@dp.message(F.text == "🔑 Получить номер")
+async def get_number_start(message: types.Message):
+    user = await get_user(message.from_user.id)
+    if user["banned"]:
+        await message.answer("🚫 Вы забанены.")
+        return
+    kb = InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text=name, callback_data=f"get:{code}")]
+        for code, name in SERVICES.items()
+    ])
+    await message.answer("Для какого сервиса нужен номер?", reply_markup=kb)
+
+@dp.callback_query(F.data.startswith("get:"))
+async def get_number_service(callback: types.CallbackQuery):
+    service = callback.data.split(":")[1]
+    user = await get_user(callback.from_user.id)
+    async with aiosqlite.connect(DB_PATH) as db:
+        cur = await db.execute(
+            "SELECT id, phone, owner_id FROM numbers "
+            "WHERE service=? AND status='active' AND owner_id != ? LIMIT 1",
+            (service, user["id"])
+        )
+        row = await cur.fetchone()
+        if not row:
+            await callback.message.edit_text(
+                f"😔 Свободных номеров под <b>{SERVICES[service]}</b> нет.",
+                parse_mode="HTML"
+            )
+            return
+        number_id, phone, owner_id = row
+        await db.execute("UPDATE numbers SET status='busy' WHERE id=?", (number_id,))
+        await db.execute(
+            "INSERT INTO orders (number_id, customer_id, owner_id, status) "
+            "VALUES (?, ?, ?, 'waiting')",
+            (number_id, user["id"], owner_id)
+        )
+        cur = await db.execute("SELECT tg_id FROM users WHERE id=?", (owner_id,))
+        owner_tg_id = (await cur.fetchone())[0]
+        await db.commit()
+    await callback.message.edit_text(
+        f"✅ Номер: <code>{phone}</code>\n"
+        f"Введи его в <b>{SERVICES[service]}</b> и жди SMS.\n"
+        f"⏱ У тебя {ORDER_TIMEOUT_MIN} минут.",
+        parse_mode="HTML"
+    )
+    try:
+        await bot.send_message(
+            owner_tg_id,
+            f"🔔 Твой номер <code>{phone}</code> используется.\n"
+            f"Когда придёт SMS — отправь <code>/sms КОД</code>.",
+            parse_mode="HTML"
+        )
+    except Exception:
+        pass
+    asyncio.create_task(order_timeout(callback.from_user.id, phone))
+
+# ===================== ТАЙМАУТ =====================
+async def order_timeout(customer_tg_id: int, phone: str):
+    await asyncio.sleep(ORDER_TIMEOUT_MIN * 60)
+    async with aiosqlite.connect(DB_PATH) as db:
+        cur = await db.execute("""
+            SELECT o.id, o.owner_id FROM orders o
+            JOIN numbers n ON n.id = o.number_id
+            WHERE n.phone=? AND o.status='waiting'
+        """, (phone,))
+        row = await cur.fetchone()
+        if not row:
+            return
+        order_id, owner_id = row
+        await db.execute("UPDATE orders SET status='timeout' WHERE id=?", (order_id,))
+        await db.execute("UPDATE numbers SET status='active' WHERE phone=?", (phone,))
+        await db.execute("UPDATE users SET timeouts=timeouts+1 WHERE id=?", (owner_id,))
+        cur = await db.execute("SELECT tg_id, timeouts FROM users WHERE id=?", (owner_id,))
+        owner_tg, timeouts = await cur.fetchone()
+        await db.commit()
+
+    # Уведомление заказчику
+    try:
+        await bot.send_message(
+            customer_tg_id,
+            f"⏰ Время ожидания SMS для <code>{phone}</code> истекло. Номер возвращён в пул.",
+            parse_mode="HTML"
+        )
+    except Exception:
+        pass
+
+    # Уведомление админам при превышении порога
+    if timeouts >= TIMEOUT_THRESHOLD:
+        for admin_id in ADMIN_IDS:
+            try:
+                await bot.send_message(
+                    admin_id,
+                    f"⚠️ Пользователь <code>{owner_tg}</code> превысил порог таймаутов ({timeouts}).",
+                    parse_mode="HTML"
+                )
+            except Exception:
+                pass
+
+# ===================== ПРИЁМ SMS =====================
+@dp.message(Command("sms"))
+async def receive_sms(message: types.Message):
+    parts = message.text.split(maxsplit=1)
+    if len(parts) < 2:
+        await message.answer("Формат: <code>/sms 123456</code>", parse_mode="HTML")
+        return
+    code = parts[1].strip()
+    user = await get_user(message.from_user.id)
+    async with aiosqlite.connect(DB_PATH) as db:
+        cur = await db.execute("""
+            SELECT o.id, o.customer_id, n.phone
+            FROM orders o JOIN numbers n ON n.id = o.number_id
+            WHERE n.owner_id=? AND o.status='waiting'
+            ORDER BY o.created_at DESC LIMIT 1
+        """, (user["id"],))
+        row = await cur.fetchone()
+        if not row:
+            await message.answer("❌ Нет активных заказов на твои номера.")
+            return
+        order_id, customer_id, phone = row
+        await db.execute("UPDATE orders SET sms_code=?, status='done' WHERE id=?", (code, order_id))
+        await db.execute("UPDATE numbers SET status='active' WHERE phone=?", (phone,))
+        await db.execute("UPDATE users SET rating=rating+1 WHERE id=?", (user["id"],))
+        await db.commit()
+        cur = await db.execute("SELECT tg_id FROM users WHERE id=?", (customer_id,))
+        customer_tg = (await cur.fetchone())[0]
+    await message.answer(f"✅ Код передан заказчику.")
+    try:
+        await bot.send_message(customer_tg, f"📩 Код: <code>{code}</code> (номер <code>{phone}</code>)", parse_mode="HTML")
+    except Exception:
+        pass
+
+# ===================== МОИ НОМЕРА / СТАТИСТИКА / ЗАКАЗЫ =====================
+@dp.message(F.text == "📋 Мои номера")
+async def my_numbers(message: types.Message):
+    user = await get_user(message.from_user.id)
+    async with aiosqlite.connect(DB_PATH) as db:
+        cur = await db.execute(
+            "SELECT phone, service, status FROM numbers WHERE owner_id=?",
+            (user["id"],)
+        )
+        rows = await cur.fetchall()
+    if not rows:
+        await message.answer("У тебя нет номеров.")
+        return
+    icons = {"active": "🟢", "busy": "🟡", "blocked": "🔴"}
+    text = "\n".join(
+        f"{icons.get(s, '⚪')} <code>{p}</code> — {SERVICES.get(svc, svc)}"
+        for p, svc, s in rows
+    )
+    await message.answer(text, parse_mode="HTML")
+
+@dp.message(F.text == "📊 Статистика")
+async def stats(message: types.Message):
+    user = await get_user(message.from_user.id)
+    async with aiosqlite.connect(DB_PATH) as db:
+        cur = await db.execute("SELECT COUNT(*) FROM numbers WHERE owner_id=?", (user["id"],))
+        total = (await cur.fetchone())[0]
+        cur = await db.execute("SELECT COUNT(*) FROM orders WHERE owner_id=? AND status='done'", (user["id"],))
+        done = (await cur.fetchone())[0]
+    await message.answer(
+        f"📊 Номеров: {total}\nУспешных: {done}\nРейтинг: {user['rating']}\nТаймаутов: {user['timeouts']}",
+        parse_mode="HTML"
+    )
+
+@dp.message(F.text == "📜 Мои заказы")
+async def my_orders(message: types.Message):
+    user = await get_user(message.from_user.id)
+    async with aiosqlite.connect(DB_PATH) as db:
+        cur = await db.execute("""
+            SELECT o.id, n.phone, o.status, o.sms_code, o.created_at
+            FROM orders o JOIN numbers n ON n.id = o.number_id
+            WHERE o.customer_id=?
+            ORDER BY o.created_at DESC LIMIT 10
+        """, (user["id"],))
+        rows = await cur.fetchall()
+    if not rows:
+        await message.answer("Заказов нет.")
+        return
+    text = "📜 <b>Последние 10 заказов</b>\n\n"
+    for oid, phone, status, code, ts in rows:
+        text += f"#{oid} <code>{phone}</code> — {status}"
+        if code:
+            text += f" (код: {code})"
+        text += "\n"
+    await message.answer(text, parse_mode="HTML")
+
+# ===================== АДМИН-ПАНЕЛЬ =====================
+def admin_kb():
+    return InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text="📈 Статистика бота", callback_data="adm:stats")],
+        [InlineKeyboardButton(text="📋 Все заказы", callback_data="adm:orders")],
+        [InlineKeyboardButton(text="🚫 Заблокировать номер", callback_data="adm:block")],
+        [InlineKeyboardButton(text="🔧 Ввести код вручную", callback_data="adm:manual")],
+        [InlineKeyboardButton(text="⛔ Забанить пользователя", callback_data="adm:ban")],
+        [InlineKeyboardButton(text="💾 Скачать БД", callback_data="adm:db")],
+        [InlineKeyboardButton(text="📄 Скачать CSV заказов", callback_data="adm:csv")],
+    ])
+
+@dp.message(Command("admin"))
+async def admin_cmd(message: types.Message):
+    if message.from_user.id not in ADMIN_IDS:
+        return
+    await message.answer("🛠 Админ-панель", reply_markup=admin_kb())
+
+@dp.message(F.text == "🛠 Админ-панель")
+async def admin_btn(message: types.Message):
+    if message.from_user.id not in ADMIN_IDS:
+        return
+    await message.answer("🛠 Админ-панель", reply_markup=admin_kb())
+
+@dp.callback_query(F.data == "adm:stats")
+async def adm_stats(callback: types.CallbackQuery):
+    if callback.from_user.id not in ADMIN_IDS:
+        return
+    async with aiosqlite.connect(DB_PATH) as db:
+        cur = await db.execute("SELECT COUNT(*) FROM users")
+        users = (await cur.fetchone())[0]
+        cur = await db.execute("SELECT COUNT(*) FROM numbers")
+        nums = (await cur.fetchone())[0]
+        cur = await db.execute("SELECT COUNT(*) FROM numbers WHERE status='active'")
+        active = (await cur.fetchone())[0]
+        cur = await db.execute("SELECT COUNT(*) FROM orders")
+        orders = (await cur.fetchone())[0]
+        cur = await db.execute("SELECT COUNT(*) FROM orders WHERE status='waiting'")
+        waiting = (await cur.fetchone())[0]
+        cur = await db.execute("SELECT COUNT(*) FROM orders WHERE status='done'")
+        done = (await cur.fetchone())[0]
+        cur = await db.execute("SELECT COUNT(*) FROM orders WHERE status='timeout'")
+        timeout = (await cur.fetchone())[0]
+    await callback.message.edit_text(
+        f"📈 <b>Статистика</b>\n"
+        f"👥 Пользователей: {users}\n"
+        f"📱 Номеров: {nums} (активных: {active})\n"
+        f"📦 Заказов: {orders}\n"
+        f"⏳ В ожидании: {waiting}\n"
+        f"✅ Завершено: {done}\n"
+        f"⏰ Таймаутов: {timeout}",
+        parse_mode="HTML",
+        reply_markup=admin_kb()
+    )
+
+@dp.callback_query(F.data == "adm:orders")
+async def adm_orders(callback: types.CallbackQuery):
+    if callback.from_user.id not in ADMIN_IDS:
+        return
+    async with aiosqlite.connect(DB_PATH) as db:
+        cur = await db.execute("""
+            SELECT o.id, n.phone, o.status, o.sms_code, o.created_at
+            FROM orders o JOIN numbers n ON n.id = o.number_id
+            ORDER BY o.created_at DESC LIMIT 20
+        """)
+        rows = await cur.fetchall()
+    if not rows:
+        await callback.message.edit_text("Заказов нет.", reply_markup=admin_kb())
+        return
+    text = "📋 <b>Последние 20 заказов</b>\n\n"
+    for oid, phone, status, code, ts in rows:
+        text += f"#{oid} <code>{phone}</code> — {status}"
+        if code:
+            text += f" (код: {code})"
+        text += "\n"
+    await callback.message.edit_text(text, parse_mode="HTML", reply_markup=admin_kb())
+
+@dp.callback_query(F.data == "adm:block")
+async def adm_block_start(callback: types.CallbackQuery, state: FSMContext):
+    if callback.from_user.id not in ADMIN_IDS:
+        return
+    await state.set_state(AdminState.block_phone)
+    await callback.message.edit_text("Введи номер для блокировки:")
+
+@dp.message(AdminState.block_phone, F.text)
+async def adm_block_do(message: types.Message, state: FSMContext):
+    if message.from_user.id not in ADMIN_IDS:
+        return
+    phone = message.text.strip()
+    async with aiosqlite.connect(DB_PATH) as db:
+        cur = await db.execute("SELECT id FROM numbers WHERE phone=?", (phone,))
+        if not await cur.fetchone():
+            await message.answer("❌ Номер не найден.")
+        else:
+            await db.execute("UPDATE numbers SET status='blocked', blocked_at=? WHERE phone=?",
+                             (datetime.now(), phone))
+            await db.commit()
+            await message.answer(f"🚫 Номер <code>{phone}</code> заблокирован на {UNBLOCK_HOURS} ч.", parse_mode="HTML")
+    await state.clear()
+
+@dp.callback_query(F.data == "adm:manual")
+async def adm_manual_start(callback: types.CallbackQuery, state: FSMContext):
+    if callback.from_user.id not in ADMIN_IDS:
+        return
+    await state.set_state(AdminState.manual_code)
+    await callback.message.edit_text("Введи: <code>+79991234567 123456</code>", parse_mode="HTML")
+
+@dp.message(AdminState.manual_code, F.text)
+async def adm_manual_do(message: types.Message, state: FSMContext):
+    if message.from_user.id not in ADMIN_IDS:
+        return
+    parts = message.text.split()
+    if len(parts) != 2:
+        await message.answer("Формат: <code>+79991234567 123456</code>", parse_mode="HTML")
+        return
+    phone, code = parts
+    async with aiosqlite.connect(DB_PATH) as db:
+        cur = await db.execute("""
+            SELECT o.id, o.customer_id FROM orders o
+            JOIN numbers n ON n.id = o.number_id
+            WHERE n.phone=? AND o.status='waiting'
+            ORDER BY o.created_at DESC LIMIT 1
+        """, (phone,))
+        row = await cur.fetchone()
+        if not row:
+            await message.answer("❌ Нет активного заказа.")
+            await state.clear()
+            return
+        order_id, customer_id = row
+        await db.execute("UPDATE orders SET sms_code=?, status='done' WHERE id=?", (code, order_id))
+        await db.execute("UPDATE numbers SET status='active' WHERE phone=?", (phone,))
+        await db.commit()
+        cur = await db.execute("SELECT tg_id FROM users WHERE id=?", (customer_id,))
+        customer_tg = (await cur.fetchone())[0]
+    await message.answer("✅ Код передан.")
+    try:
+        await bot.send_message(customer_tg, f"📩 Код: <code>{code}</code> (номер <code>{phone}</code>)", parse_mode="HTML")
+    except Exception:
+        pass
+    await state.clear()
+
+@dp.callback_query(F.data == "adm:ban")
+async def adm_ban_start(callback: types.CallbackQuery, state: FSMContext):
+    if callback.from_user.id not in ADMIN_IDS:
+        return
+    await state.set_state(AdminState.ban_user)
+    await callback.message.edit_text("Введи Telegram ID для бана:")
+
+@dp.message(AdminState.ban_user, F.text)
+async def adm_ban_do(message: types.Message, state: FSMContext):
+    if message.from_user.id not in ADMIN_IDS:
+        return
+    try:
+        tg_id = int(message.text.strip())
+    except ValueError:
+        await message.answer("❌ Нужно число.")
+        return
+    async with aiosqlite.connect(DB_PATH) as db:
+        cur = await db.execute("SELECT id FROM users WHERE tg_id=?", (tg_id,))
+        if not await cur.fetchone():
+            await message.answer("❌ Пользователь не найден.")
+        else:
+            await db.execute("UPDATE users SET banned=1 WHERE tg_id=?", (tg_id,))
+            await db.commit()
+            await message.answer(f"⛔ Пользователь <code>{tg_id}</code> забанен.", parse_mode="HTML")
+    await state.clear()
+
+@dp.callback_query(F.data == "adm:db")
+async def adm_db(callback: types.CallbackQuery):
+    if callback.from_user.id not in ADMIN_IDS:
+        return
+    try:
+        await callback.message.answer_document(FSInputFile(DB_PATH))
+    except Exception as e:
+        await callback.message.answer(f"❌ Ошибка: {e}")
+
+@dp.callback_query(F.data == "adm:csv")
+async def adm_csv(callback: types.CallbackQuery):
+    if callback.from_user.id not in ADMIN_IDS:
+        return
+    async with aiosqlite.connect(DB_PATH) as db:
+        cur = await db.execute("""
+            SELECT o.id, n.phone, o.status, o.sms_code, o.created_at
+            FROM orders o JOIN numbers n ON n.id = o.number_id
+            ORDER BY o.created_at DESC
+        """)
+        rows = await cur.fetchall()
+    output = io.StringIO()
+    writer = csv.writer(output)
+    writer.writerow(["id", "phone", "status", "sms_code", "created_at"])
+    writer.writerows(rows)
+    file = io.BytesIO(output.getvalue().encode("utf-8"))
+    file.name = "orders.csv"
+    await callback.message.answer_document(types.BufferedInputFile(file.read(), filename="orders.csv"))
+
+# ===================== АВТОСНЯТИЕ БЛОКИРОВОК =====================
+async def unblock_loop():
+    while True:
+        await asyncio.sleep(3600)  # раз в час
+        threshold = datetime.now() - timedelta(hours=UNBLOCK_HOURS)
+        async with aiosqlite.connect(DB_PATH) as db:
+            await db.execute(
+                "UPDATE numbers SET status='active', blocked_at=NULL "
+                "WHERE status='blocked' AND blocked_at < ?",
+                (threshold,)
+            )
+            await db.commit()
+
+# ===================== ОТМЕНА =====================
+@dp.message(Command("cancel"))
+async def cancel(message: types.Message, state: FSMContext):
+    await state.clear()
+    is_admin = message.from_user.id in ADMIN_IDS
+    await message.answer("Отменено.", reply_markup=main_kb(is_admin))
+
+# ===================== ЗАПУСК =====================
+async def main():
+    await init_db()
+    asyncio.create_task(unblock_loop())
+    print("Бот запущен")
+    await dp.start_polling(bot)
+
+if __name__ == "__main__":
+    asyncio.run(main())
